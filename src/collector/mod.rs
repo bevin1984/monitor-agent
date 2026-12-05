@@ -51,11 +51,12 @@ pub struct CpuSection {
     pub process_count: u64,
 }
 
-/// 采集器，持有有状态采集器（CPU/磁盘IO/网络）的跨周期快照。
+/// 采集器，持有有状态采集器（Host/CPU/磁盘IO/网络）的跨周期快照。
 pub struct Collector {
     filters: CompiledFilters,
     cfg: CollectConfig,
     label: String,
+    host: host::HostCollector,
     cpu: cpu::CpuCollector,
     disk_io: diskio::DiskIoCollector,
     network: network::NetworkCollector,
@@ -63,10 +64,16 @@ pub struct Collector {
 
 impl Collector {
     pub fn new(cfg: &Config) -> anyhow::Result<Self> {
+        let label = if cfg.agent.label.is_empty() {
+            read_hostname()
+        } else {
+            cfg.agent.label.clone()
+        };
         Ok(Self {
             filters: cfg.compiled_filters()?,
             cfg: cfg.collect.clone(),
-            label: cfg.agent.label.clone(),
+            label,
+            host: host::HostCollector::new(),
             cpu: cpu::CpuCollector::new(),
             disk_io: diskio::DiskIoCollector::new(),
             network: network::NetworkCollector::new(),
@@ -74,29 +81,32 @@ impl Collector {
     }
 
     /// 启动时建立差值类指标基线（常驻模式调用；--once 不调用）。
-    pub fn warmup(&mut self) -> anyhow::Result<()> {
-        self.cpu.warmup()?;
+    /// 单个子采集器失败降级为 warn，不阻断启动。
+    pub fn warmup(&mut self) {
+        if self.cfg.cpu {
+            if let Err(e) = self.cpu.warmup() {
+                log::warn!("CPU warmup 失败（首轮使用率将缺省）: {e}");
+            }
+        }
         if self.cfg.disk_io.enabled {
-            self.disk_io.warmup(&self.filters)?;
+            if let Err(e) = self.disk_io.warmup(&self.filters) {
+                log::warn!("disk_io warmup 失败（首轮速率将缺省）: {e}");
+            }
         }
         if self.cfg.network.enabled {
-            self.network.warmup(&self.filters)?;
+            if let Err(e) = self.network.warmup(&self.filters) {
+                log::warn!("network warmup 失败（首轮速率将缺省）: {e}");
+            }
         }
-        Ok(())
     }
 
     pub fn collect(&mut self) -> MetricSnapshot {
         let ts = unix_now();
-        let label = if self.label.is_empty() {
-            read_hostname()
-        } else {
-            self.label.clone()
-        };
         let mut s = MetricSnapshot {
             schema_version: 1,
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             ts,
-            label,
+            label: self.label.clone(),
             host: None,
             cpu: None,
             memory: None,
@@ -107,7 +117,7 @@ impl Collector {
         };
 
         if self.cfg.host {
-            if let Ok(h) = host::read() {
+            if let Ok(h) = self.host.collect() {
                 s.host = Some(h);
             }
         }

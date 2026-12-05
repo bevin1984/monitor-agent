@@ -76,32 +76,39 @@ fn statvfs(path: &str) -> std::io::Result<DiskUsage> {
     }
     let fr = s.f_frsize as u64;
     Ok(DiskUsage {
-        total: s.f_blocks as u64 * fr,
-        bfree: s.f_bfree as u64 * fr,
-        avail: s.f_bavail as u64 * fr,
+        total: (s.f_blocks as u64).saturating_mul(fr),
+        bfree: (s.f_bfree as u64).saturating_mul(fr),
+        avail: (s.f_bavail as u64).saturating_mul(fr),
     })
 }
 
-/// 采集磁盘空间：过滤后对每个挂载点 statvfs。
+/// 采集磁盘空间：先按设备前缀与文件系统类型过滤，再做转义解码与 statvfs。
 pub fn collect(mounts_text: &str, filters: &CompiledFilters) -> Vec<DiskMetrics> {
-    let entries = parse_mounts(mounts_text);
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for e in entries {
-        if !e.device.starts_with("/dev/") {
+    for line in mounts_text.lines() {
+        let mut iter = line.split_whitespace();
+        let (Some(raw_dev), Some(raw_mp), Some(fstype), Some(_opts)) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            continue;
+        };
+        if !raw_dev.starts_with("/dev/") {
             continue;
         }
-        if filters.fstype_block.contains(&e.fstype) {
+        if filters.fstype_block.contains(fstype) {
             continue;
         }
-        if filters.mountpoint_block.is_match(&e.mountpoint) {
+        let mountpoint = unescape_octal(raw_mp);
+        if filters.mountpoint_block.is_match(&mountpoint) {
             continue;
         }
+        let device = unescape_octal(raw_dev);
         // 同设备多次挂载（bind）只取第一个
-        if !seen.insert(e.device.clone()) {
+        if !seen.insert(device.clone()) {
             continue;
         }
-        match statvfs(&e.mountpoint) {
+        match statvfs(&mountpoint) {
             Ok(u) => {
                 let total = u.total;
                 let used = total.saturating_sub(u.bfree);
@@ -111,9 +118,9 @@ pub fn collect(mounts_text: &str, filters: &CompiledFilters) -> Vec<DiskMetrics>
                     0.0
                 };
                 out.push(DiskMetrics {
-                    device: e.device,
-                    mountpoint: e.mountpoint,
-                    fstype: e.fstype,
+                    device,
+                    mountpoint,
+                    fstype: fstype.to_string(),
                     total_bytes: total,
                     used_bytes: used,
                     free_bytes: u.avail,
@@ -121,7 +128,7 @@ pub fn collect(mounts_text: &str, filters: &CompiledFilters) -> Vec<DiskMetrics>
                 });
             }
             Err(err) => {
-                log::warn!("statvfs {} 失败: {}", e.mountpoint, err);
+                log::warn!("statvfs {} 失败: {}", mountpoint, err);
             }
         }
     }

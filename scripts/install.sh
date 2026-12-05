@@ -10,11 +10,15 @@
 #     sh install.sh --key xxx --label web-01
 #
 # 环境变量：
-#   MONITOR_AGENT_REPO  发布下载基址（默认见下方，请改为你的发布地址）
+#   MONITOR_AGENT_REPO  发布下载基址（必须以 https:// 开头，默认见下方）
 
 set -e
 
 REPO_BASE="${MONITOR_AGENT_REPO:-https://github.com/bevin1984/monitor-agent/releases}"
+case "$REPO_BASE" in
+  https://*) ;;
+  *) echo "错误：MONITOR_AGENT_REPO 必须以 https:// 开头" >&2; exit 1 ;;
+esac
 KEY=""
 LABEL=""
 SERVER_URL=""
@@ -94,7 +98,7 @@ else
   elif command -v yum >/dev/null 2>&1; then
     yum install -y "$PKG" >/dev/null
   else
-    rpm -Uvh --force "$PKG"
+    rpm -Uvh "$PKG"
   fi
 fi
 
@@ -102,16 +106,20 @@ fi
 CFG=/etc/monitor-agent/config.toml
 echo "==> 写入配置 $CFG"
 set_conf() {
+  # 先做 TOML 字符串转义（\ 和 "），再做 sed 替换串转义（\ 需再翻倍，| 是分隔符，& 是整体匹配）
+  toml_val=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  sed_val=$(printf '%s' "$toml_val" | sed -e 's/\\/\\\\/g' -e 's/[|&]/\\&/g')
   if grep -q "^$1 *=" "$CFG" 2>/dev/null; then
-    sed -i "s|^$1 *=.*|$1 = \"$2\"|" "$CFG"
+    sed -i "s|^$1 *=.*|$1 = \"${sed_val}\"|" "$CFG"
   else
-    echo "$1 = \"$2\"" >> "$CFG"
+    printf '%s = "%s"\n' "$1" "$toml_val" >> "$CFG"
   fi
 }
 set_conf key "$KEY"
 [ -n "$LABEL" ] && set_conf label "$LABEL"
 [ -n "$SERVER_URL" ] && set_conf url "$SERVER_URL"
-chown -R monitor-agent:monitor-agent /etc/monitor-agent 2>/dev/null || true
+chown root:monitor-agent /etc/monitor-agent "$CFG" 2>/dev/null || true
+chmod 750 /etc/monitor-agent 2>/dev/null || true
 chmod 640 "$CFG" 2>/dev/null || true
 
 echo "==> 启用并启动服务"

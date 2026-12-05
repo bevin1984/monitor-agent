@@ -6,7 +6,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::collections::VecDeque;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,8 +43,8 @@ impl Reporter {
         })
     }
 
-    /// 发送快照：失败且启用队列则入队等待补传。
-    pub fn send(&mut self, snapshot: &MetricSnapshot) {
+    /// 发送快照：瞬态失败且启用队列则入队等待补传；确定性失败（如 3xx/4xx）直接丢弃。
+    pub fn send(&mut self, snapshot: &MetricSnapshot, stop: &AtomicBool) {
         let payload = match serde_json::to_string(snapshot) {
             Ok(s) => s,
             Err(e) => {
@@ -51,14 +52,21 @@ impl Reporter {
                 return;
             }
         };
-        if self.post_with_retry(&payload) {
-            self.drain_queue();
-        } else if self.max_items > 0 {
-            if self.queue.len() >= self.max_items {
-                self.queue.pop_front();
+        match self.post_with_retry(&payload, stop) {
+            PostOutcome::Ok => self.drain_queue(stop),
+            PostOutcome::NoRetry(_) => {
+                // 确定性失败（如 401/403/404/3xx）不入队，避免毒丸污染补传队列
             }
-            self.queue.push_back(payload);
-            log::warn!("上报失败已入队补传（队列长度 {}）", self.queue.len());
+            PostOutcome::Retry(_) => {
+                // 正在退出：内存队列即将随进程销毁，不再入队
+                if !stop.load(Ordering::SeqCst) && self.max_items > 0 {
+                    if self.queue.len() >= self.max_items {
+                        self.queue.pop_front();
+                    }
+                    self.queue.push_back(payload);
+                    log::warn!("上报失败已入队补传（队列长度 {}）", self.queue.len());
+                }
+            }
         }
     }
 
@@ -67,45 +75,76 @@ impl Reporter {
         self.queue.len()
     }
 
-    fn post_with_retry(&self, payload: &str) -> bool {
+    fn post_with_retry(&self, payload: &str, stop: &AtomicBool) -> PostOutcome {
         let mut delay = self.base_delay;
+        let mut last_err = String::new();
         for attempt in 0..=self.max_retries {
+            if stop.load(Ordering::SeqCst) {
+                return PostOutcome::Retry("收到退出信号，中止上报".to_string());
+            }
             match post_once(&self.agent, &self.url, &self.key_header, &self.key, payload) {
-                PostOutcome::Ok => return true,
+                PostOutcome::Ok => return PostOutcome::Ok,
                 PostOutcome::NoRetry(msg) => {
                     log::error!("上报失败（不重试）: {msg}");
-                    return false;
+                    return PostOutcome::NoRetry(msg);
                 }
                 PostOutcome::Retry(msg) => {
+                    last_err = msg;
                     if attempt < self.max_retries {
-                        log::warn!("上报失败（第{}次，重试）: {msg}", attempt + 1);
-                        std::thread::sleep(delay);
+                        log::warn!("上报失败（第{}次，重试）: {last_err}", attempt + 1);
+                        sleep_interruptible_ms(delay, stop);
                         delay = delay.saturating_mul(2);
                     } else {
-                        log::error!("上报失败（重试耗尽）: {msg}");
+                        log::error!("上报失败（重试耗尽）: {last_err}");
                     }
                 }
             }
         }
-        false
+        PostOutcome::Retry(last_err)
     }
 
-    fn drain_queue(&mut self) {
+    fn drain_queue(&mut self, stop: &AtomicBool) {
         let n = self.flush_batch.min(self.queue.len());
         for _ in 0..n {
-            let payload = match self.queue.front() {
-                Some(p) => p.clone(),
-                None => break,
-            };
-            if matches!(
-                post_once(&self.agent, &self.url, &self.key_header, &self.key, &payload),
-                PostOutcome::Ok
-            ) {
-                self.queue.pop_front();
-            } else {
+            if stop.load(Ordering::SeqCst) {
                 break;
             }
+            let payload = match self.queue.pop_front() {
+                Some(p) => p,
+                None => break,
+            };
+            match post_once(&self.agent, &self.url, &self.key_header, &self.key, &payload) {
+                PostOutcome::Ok => {}
+                PostOutcome::NoRetry(msg) => {
+                    log::warn!(
+                        "补传条目被服务端永久拒绝，已丢弃: {msg}（剩余队列 {}）",
+                        self.queue.len()
+                    );
+                }
+                PostOutcome::Retry(msg) => {
+                    self.queue.push_front(payload);
+                    log::warn!(
+                        "补传暂时失败，暂停本次补传: {msg}（剩余队列 {}）",
+                        self.queue.len()
+                    );
+                    break;
+                }
+            }
         }
+    }
+}
+
+/// 分段可中断 sleep，避免重试退避阻塞优雅退出。
+fn sleep_interruptible_ms(d: Duration, stop: &AtomicBool) {
+    let step = Duration::from_millis(200);
+    let mut remaining = d;
+    while remaining > Duration::ZERO {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let s = step.min(remaining);
+        std::thread::sleep(s);
+        remaining = remaining.saturating_sub(s);
     }
 }
 
@@ -119,9 +158,26 @@ enum PostOutcome {
 fn classify_http_status(code: u16) -> PostOutcome {
     match code {
         200..=299 => PostOutcome::Ok,
-        400..=499 => PostOutcome::NoRetry(format!("HTTP {code}")),
+        408 | 429 => PostOutcome::Retry(format!("HTTP {code}")),
+        300..=499 => PostOutcome::NoRetry(format!("HTTP {code}")),
         _ => PostOutcome::Retry(format!("HTTP {code}")),
     }
+}
+
+/// 读取并丢弃响应体（上限 64 KiB），确保 ureq 将 Keep-Alive 连接归还连接池。
+/// 返回读取的字节数。
+fn drain_response_body(resp: ureq::Response) -> usize {
+    const MAX_DRAIN_BYTES: usize = 64 * 1024;
+    let mut reader = resp.into_reader();
+    let mut sink = [0u8; 4096];
+    let mut total = 0usize;
+    while total < MAX_DRAIN_BYTES {
+        match reader.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    total
 }
 
 fn post_once(
@@ -137,16 +193,27 @@ fn post_once(
         .set("Content-Type", "application/json")
         .send_string(payload)
     {
-        Ok(_) => PostOutcome::Ok,
-        Err(ureq::Error::Status(code, _)) => classify_http_status(code),
+        Ok(resp) => {
+            let status = resp.status();
+            drain_response_body(resp);
+            classify_http_status(status)
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            drain_response_body(resp);
+            classify_http_status(code)
+        }
         Err(ureq::Error::Transport(t)) => PostOutcome::Retry(format!("transport: {t}")),
     }
 }
 
 fn build_agent(cfg: &Config) -> anyhow::Result<ureq::Agent> {
+    let req_timeout = Duration::from_secs(cfg.network_client.request_timeout_secs);
     let mut builder = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(cfg.network_client.connect_timeout_secs))
-        .timeout_read(Duration::from_secs(cfg.network_client.request_timeout_secs));
+        .timeout_read(req_timeout)
+        .timeout_write(req_timeout)
+        .timeout(req_timeout);
 
     if cfg.server.tls_skip_verify {
         let tls = ClientConfig::builder_with_provider(Arc::new(
@@ -245,8 +312,13 @@ mod tests {
     fn classify_status() {
         assert!(matches!(classify_http_status(200), PostOutcome::Ok));
         assert!(matches!(classify_http_status(204), PostOutcome::Ok));
+        assert!(matches!(classify_http_status(301), PostOutcome::NoRetry(_)));
+        assert!(matches!(classify_http_status(302), PostOutcome::NoRetry(_)));
+        assert!(matches!(classify_http_status(307), PostOutcome::NoRetry(_)));
         assert!(matches!(classify_http_status(401), PostOutcome::NoRetry(_)));
         assert!(matches!(classify_http_status(404), PostOutcome::NoRetry(_)));
+        assert!(matches!(classify_http_status(408), PostOutcome::Retry(_)));
+        assert!(matches!(classify_http_status(429), PostOutcome::Retry(_)));
         assert!(matches!(classify_http_status(500), PostOutcome::Retry(_)));
         assert!(matches!(classify_http_status(502), PostOutcome::Retry(_)));
     }
@@ -255,5 +327,252 @@ mod tests {
     fn build_default_agent() {
         let cfg = Config::default();
         assert!(Reporter::new(&cfg).is_ok(), "默认配置应能构建 reporter");
+    }
+
+    // ---- 以下用本地 mock 接收端验证上报行为（真实 TCP + HTTP，无 TLS）----
+
+    use crate::collector::Collector;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+    use std::thread::JoinHandle;
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+
+    fn status(code: u16, reason: &str) -> String {
+        format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    /// 本地 mock 接收端：按脚本顺序返回原始 HTTP 应答（最后一条重复），统计请求数与 TCP 连接数。
+    struct MockReceiver {
+        url: String,
+        hits: Arc<AtomicUsize>,
+        conns: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<JoinHandle<()>>,
+    }
+
+    impl MockReceiver {
+        /// `script` 接收 mock 自身的 `host:port`，返回应答列表。
+        fn start(script: impl FnOnce(&str) -> Vec<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/report");
+            let script = script(&addr.to_string());
+            assert!(!script.is_empty());
+            let hits = Arc::new(AtomicUsize::new(0));
+            let conns = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (hits2, conns2, stop2) =
+                (Arc::clone(&hits), Arc::clone(&conns), Arc::clone(&stop));
+            let accept_thread = std::thread::spawn(move || {
+                while !stop2.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            conns2.fetch_add(1, Ordering::SeqCst);
+                            let (script, hits) = (script.clone(), Arc::clone(&hits2));
+                            std::thread::spawn(move || serve_connection(stream, &script, &hits));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            });
+            Self {
+                url,
+                hits,
+                conns,
+                stop,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for MockReceiver {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(t) = self.accept_thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// 在一条连接上循环处理请求（支持 Keep-Alive），连接关闭或 5 秒无数据时退出。
+    fn serve_connection(mut stream: TcpStream, script: &[String], hits: &AtomicUsize) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_length = head
+                .lines()
+                .filter_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .next()
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            let resp = script[n.min(script.len() - 1)].as_str();
+            // 应答头与应答体分两次发送并稍作停顿，模拟真实网络中二者分批到达：
+            // 这样客户端必须读完响应体，连接才能复用，否则会另起一条连接
+            let (head, body) = match resp.find("\r\n\r\n") {
+                Some(pos) => (&resp[..pos + 4], &resp[pos + 4..]),
+                None => (resp, ""),
+            };
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if !body.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+                if stream.write_all(body.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            buf.drain(..header_end + content_length);
+        }
+    }
+
+    fn reporter(url: &str, max_retries: u32, base_delay_ms: u64) -> Reporter {
+        let mut cfg = Config::default();
+        cfg.server.url = url.to_string();
+        cfg.server.key = "test-key".to_string();
+        cfg.network_client.max_retries = max_retries;
+        cfg.network_client.retry_base_delay_ms = base_delay_ms;
+        cfg.validate().unwrap();
+        Reporter::new(&cfg).unwrap()
+    }
+
+    fn snapshot() -> MetricSnapshot {
+        Collector::new(&Config::default()).unwrap().collect()
+    }
+
+    #[test]
+    fn success_reuses_keep_alive_connection() {
+        let mock = MockReceiver::start(|_| vec![OK.to_string()]);
+        let mut r = reporter(&mock.url, 0, 1);
+        let stop = AtomicBool::new(false);
+        for _ in 0..3 {
+            r.send(&snapshot(), &stop);
+        }
+        assert_eq!(mock.hits(), 3);
+        assert_eq!(r.queued(), 0);
+        assert_eq!(
+            mock.conns.load(Ordering::SeqCst),
+            1,
+            "响应体读完后应复用同一条 TCP 连接"
+        );
+    }
+
+    #[test]
+    fn redirect_is_not_followed_and_not_queued() {
+        // 重定向目标指向 mock 自身：若被跟随，mock 会收到第二次请求
+        let mock = MockReceiver::start(|addr| {
+            vec![format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/other\r\nContent-Length: 0\r\n\r\n"
+            )]
+        });
+        let mut r = reporter(&mock.url, 3, 1);
+        let stop = AtomicBool::new(false);
+        r.send(&snapshot(), &stop);
+        assert_eq!(mock.hits(), 1, "3xx 不应重试，也不应跟随重定向");
+        assert_eq!(r.queued(), 0, "确定性失败不应入队");
+    }
+
+    #[test]
+    fn permanent_4xx_is_not_retried_or_queued() {
+        let mock = MockReceiver::start(|_| vec![status(401, "Unauthorized")]);
+        let mut r = reporter(&mock.url, 3, 1);
+        let stop = AtomicBool::new(false);
+        r.send(&snapshot(), &stop);
+        assert_eq!(mock.hits(), 1);
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn transient_failure_retries_then_queues() {
+        for resp in [status(500, "Internal Server Error"), status(429, "Too Many Requests")] {
+            let mock = MockReceiver::start(|_| vec![resp]);
+            let mut r = reporter(&mock.url, 2, 1);
+            let stop = AtomicBool::new(false);
+            r.send(&snapshot(), &stop);
+            assert_eq!(mock.hits(), 3, "1 次首发 + 2 次重试");
+            assert_eq!(r.queued(), 1, "瞬态失败耗尽重试后入队");
+        }
+    }
+
+    #[test]
+    fn queue_drains_after_recovery_and_drops_rejected_items() {
+        let mock = MockReceiver::start(|_| {
+            vec![
+                status(500, "Internal Server Error"),
+                status(500, "Internal Server Error"),
+                status(500, "Internal Server Error"),
+                OK.to_string(),
+                status(410, "Gone"),
+            ]
+        });
+        let mut r = reporter(&mock.url, 2, 1);
+        let stop = AtomicBool::new(false);
+        r.send(&snapshot(), &stop);
+        assert_eq!((mock.hits(), r.queued()), (3, 1), "重试耗尽后入队");
+
+        // 服务恢复：新数据 2xx，随后补传的旧数据被 410 永久拒绝 → 丢弃，不阻塞队列
+        r.send(&snapshot(), &stop);
+        assert_eq!(mock.hits(), 5, "新数据 1 次 + 补传 1 次");
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn stop_flag_interrupts_retry_backoff() {
+        let mock = MockReceiver::start(|_| vec![status(503, "Service Unavailable")]);
+        // 退避从 60s 起步：若不可中断，本测试会卡住
+        let mut r = reporter(&mock.url, 5, 60_000);
+        let stop = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        r.send(&snapshot(), &stop);
+        assert!(started.elapsed() < Duration::from_secs(5), "退避应被退出信号打断");
+        assert_eq!(mock.hits(), 1);
+        assert_eq!(r.queued(), 0, "退出中不应再入队");
+    }
+
+    #[test]
+    fn drain_body_reads_to_end_with_cap() {
+        let resp = ureq::Response::new(200, "OK", "{\"ok\":true}").unwrap();
+        assert_eq!(drain_response_body(resp), 11);
+
+        let big = "x".repeat(200_000);
+        let resp = ureq::Response::new(200, "OK", &big).unwrap();
+        let n = drain_response_body(resp);
+        assert!(
+            (64 * 1024..=64 * 1024 + 4096).contains(&n),
+            "超过上限应停止读取，实际 {n}"
+        );
     }
 }

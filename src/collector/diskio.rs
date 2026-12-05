@@ -82,6 +82,7 @@ impl DiskIoCollector {
             }
         }
         self.prev = cur.into_iter().map(|(k, v)| (k, (v, now))).collect();
+        out.sort_by(|a, b| a.device.cmp(&b.device));
         out
     }
 }
@@ -116,8 +117,8 @@ fn snapshot(filters: &CompiledFilters) -> Result<HashMap<String, DiskStat>> {
     let text = std::fs::read_to_string("/proc/diskstats")?;
     Ok(parse_diskstats(&text)
         .into_iter()
-        .filter(|(name, _)| is_top_level(name))
         .filter(|(name, _)| !filters.device_block.is_match(name))
+        .filter(|(name, _)| is_top_level(name))
         .collect())
 }
 

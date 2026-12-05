@@ -85,6 +85,7 @@ impl NetworkCollector {
             });
         }
         self.prev = cur.into_iter().map(|(k, v)| (k, (v, now))).collect();
+        out.sort_by(|a, b| a.interface.cmp(&b.interface));
         out
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Lightweight server resource monitoring agent that collects metrics and pushes JSON to a receiver."
 license = "MIT"
@@ -9,21 +9,21 @@ homepage = "https://github.com/bevin1984/monitor-agent"
 repository = "https://github.com/bevin1984/monitor-agent"
 
 [dependencies]
-ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-clap = { version = "4", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "derive"] }
 log = "0.4"
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 anyhow = "1"
 libc = "0.2"
 globset = "0.4"
 signal-hook = "0.3"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"
@@ -37,8 +37,9 @@ assets = [
     { source = "assets/config.toml", dest = "/etc/monitor-agent/config.toml", mode = "640", config = "noreplace" },
     { source = "assets/config.example.toml", dest = "/etc/monitor-agent/config.example.toml", mode = "644" },
 ]
-post_install_script = '''if ! id -u monitor-agent >/dev/null 2>&1; then useradd --system --no-create-home --shell /usr/sbin/nologin monitor-agent; fi
-chown -R monitor-agent:monitor-agent /etc/monitor-agent
+post_install_script = '''if ! id -u monitor-agent >/dev/null 2>&1; then useradd --system --user-group --no-create-home --shell /usr/sbin/nologin monitor-agent; fi
+chown root:monitor-agent /etc/monitor-agent /etc/monitor-agent/config.toml
+chmod 750 /etc/monitor-agent
 chmod 640 /etc/monitor-agent/config.toml
 systemctl daemon-reload
 systemctl enable monitor-agent

@@ -196,28 +196,34 @@ impl Config {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut cfg = if path.as_ref().exists() {
             let text = std::fs::read_to_string(&path)?;
-            toml::from_str::<Config>(&text)?
+            // 仅输出错误摘要，避免 toml_edit 的 Display 回显可能包含 key 的原始配置行
+            toml::from_str::<Config>(&text)
+                .map_err(|e| anyhow::anyhow!("解析配置文件失败: {}", e.message()))?
         } else {
-            log::warn!(
-                "配置文件 {} 不存在，使用默认值",
-                path.as_ref().display()
-            );
+            // 日志在配置加载之后才初始化，"配置文件缺失"的提示由调用方输出
             Config::default()
         };
         cfg.apply_env();
-        cfg.validate()?;
-        Ok(cfg)
+        cfg.finalize()
+    }
+
+    /// 规范化（去掉 url/key 首尾空白）并校验。
+    fn finalize(mut self) -> Result<Self> {
+        self.server.url = self.server.url.trim().to_string();
+        self.server.key = self.server.key.trim().to_string();
+        self.validate()?;
+        Ok(self)
     }
 
     /// 环境变量覆盖（便于编排/容器注入）。优先级高于配置文件。
     fn apply_env(&mut self) {
         if let Ok(v) = std::env::var("MONITOR_AGENT_SERVER_URL") {
-            if !v.is_empty() {
+            if !v.trim().is_empty() {
                 self.server.url = v;
             }
         }
         if let Ok(v) = std::env::var("MONITOR_AGENT_KEY") {
-            if !v.is_empty() {
+            if !v.trim().is_empty() {
                 self.server.key = v;
             }
         }
@@ -225,8 +231,11 @@ impl Config {
             self.agent.label = v;
         }
         if let Ok(v) = std::env::var("MONITOR_AGENT_INTERVAL_MINUTES") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.agent.interval_minutes = n;
+            match v.trim().parse::<u64>() {
+                Ok(n) => self.agent.interval_minutes = n,
+                Err(_) => eprintln!(
+                    "警告: 环境变量 MONITOR_AGENT_INTERVAL_MINUTES 值无效（{v:?}），已忽略"
+                ),
             }
         }
     }
@@ -240,11 +249,23 @@ impl Config {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             bail!("server.url 必须以 http:// 或 https:// 开头");
         }
-        if self.agent.interval_minutes == 0 {
-            bail!("agent.interval_minutes 必须 >= 1");
+        if self.agent.interval_minutes == 0 || self.agent.interval_minutes > 1440 {
+            bail!("agent.interval_minutes 必须在 1..=1440 之间");
+        }
+        if self.network_client.connect_timeout_secs == 0 {
+            bail!("network_client.connect_timeout_secs 必须 >= 1");
+        }
+        if self.network_client.request_timeout_secs == 0 {
+            bail!("network_client.request_timeout_secs 必须 >= 1");
         }
         if self.network_client.max_retries > 10 {
             bail!("network_client.max_retries 过大（需 <= 10）");
+        }
+        if self.network_client.retry_base_delay_ms > 60_000 {
+            bail!("network_client.retry_base_delay_ms 过大（需 <= 60000）");
+        }
+        if self.retry_queue.enabled && self.retry_queue.flush_batch_size == 0 {
+            bail!("retry_queue.flush_batch_size 必须 >= 1");
         }
         Ok(())
     }
@@ -349,5 +370,49 @@ interface_blocklist = ["lo", "docker*", "veth*"]
         assert!(f.device_block.is_match("loop0"));
         assert!(!f.device_block.is_match("sda"));
         assert!(f.fstype_block.contains("tmpfs"));
+    }
+
+    #[test]
+    fn validate_bounds() {
+        let mut c = Config::default();
+        assert!(c.validate().is_ok());
+
+        c.agent.interval_minutes = 1441;
+        assert!(c.validate().is_err(), "采集间隔上限 1440 分钟");
+        c.agent.interval_minutes = 1;
+
+        c.network_client.connect_timeout_secs = 0;
+        assert!(c.validate().is_err());
+        c.network_client.connect_timeout_secs = 5;
+
+        c.network_client.request_timeout_secs = 0;
+        assert!(c.validate().is_err());
+        c.network_client.request_timeout_secs = 15;
+
+        c.network_client.max_retries = 11;
+        assert!(c.validate().is_err());
+        c.network_client.max_retries = 3;
+
+        c.network_client.retry_base_delay_ms = 60_001;
+        assert!(c.validate().is_err());
+        c.network_client.retry_base_delay_ms = 500;
+
+        c.retry_queue.flush_batch_size = 0;
+        assert!(c.validate().is_err(), "启用补传队列时批量必须 >= 1");
+        c.retry_queue.enabled = false;
+        assert!(c.validate().is_ok(), "未启用队列时不校验批量");
+    }
+
+    #[test]
+    fn finalize_trims_url_and_key() {
+        let toml = r#"
+[server]
+url = "  https://example.com/api  "
+key = "  abc123  "
+"#;
+        let c: Config = toml::from_str(toml).unwrap();
+        let c = c.finalize().unwrap();
+        assert_eq!(c.server.url, "https://example.com/api");
+        assert_eq!(c.server.key, "abc123");
     }
 }

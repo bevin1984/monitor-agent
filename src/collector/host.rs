@@ -21,6 +21,32 @@ pub struct HostMetrics {
     pub uptime_secs: u64,
 }
 
+/// 有状态的主机元数据采集器：静态字段仅在启动时读取一次，每周期只刷新 uptime_secs。
+pub struct HostCollector {
+    cached: Option<HostMetrics>,
+}
+
+impl HostCollector {
+    pub fn new() -> Self {
+        Self { cached: None }
+    }
+
+    pub fn collect(&mut self) -> Result<HostMetrics> {
+        let h = match &mut self.cached {
+            Some(c) => {
+                c.uptime_secs = parse_uptime().unwrap_or(0);
+                c.clone()
+            }
+            None => {
+                let fresh = read()?;
+                self.cached = Some(fresh.clone());
+                fresh
+            }
+        };
+        Ok(h)
+    }
+}
+
 pub fn read() -> Result<HostMetrics> {
     let hostname = read_first_line("/proc/sys/kernel/hostname").unwrap_or_default();
     let machine_id = read_first_line("/etc/machine-id")
@@ -82,6 +108,7 @@ pub fn parse_cpuinfo() -> Result<(String, u64)> {
 
 pub fn parse_cpuinfo_text(text: &str) -> (String, u64) {
     let mut model = String::new();
+    let mut fallback_model = String::new();
     let mut cores = 0u64;
     for line in text.lines() {
         if let Some((k, v)) = line.split_once(':') {
@@ -89,11 +116,19 @@ pub fn parse_cpuinfo_text(text: &str) -> (String, u64) {
             let v = v.trim();
             if k == "model name" && model.is_empty() {
                 model = v.to_string();
+            } else if matches!(k, "Hardware" | "Model" | "Processor")
+                && fallback_model.is_empty()
+                && !v.is_empty()
+            {
+                fallback_model = v.to_string();
             }
             if k == "processor" {
                 cores += 1;
             }
         }
+    }
+    if model.is_empty() {
+        model = fallback_model;
     }
     (model, cores)
 }
@@ -131,6 +166,20 @@ mod tests {
         let (model, cores) = parse_cpuinfo_text(s);
         assert_eq!(model, "Intel(R) Xeon(R) CPU @ 2.70GHz");
         assert_eq!(cores, 2);
+    }
+
+    #[test]
+    fn parse_cpuinfo_fallback_model() {
+        // ARM 平台没有 model name：依次回退到 Hardware / Model / Processor
+        let arm = "processor\t: 0\nBogoMIPS\t: 48.00\nCPU part\t: 0xd03\n\
+                   processor\t: 1\nCPU part\t: 0xd03\nHardware\t: BCM2835\nModel\t\t: Raspberry Pi 3\n";
+        let (model, cores) = parse_cpuinfo_text(arm);
+        assert_eq!(cores, 2);
+        assert_eq!(model, "BCM2835");
+
+        // x86 存在 model name 时不使用回退字段
+        let x86 = "processor\t: 0\nmodel\t\t: 158\nmodel name\t: Intel(R) Xeon(R) CPU\n";
+        assert_eq!(parse_cpuinfo_text(x86).0, "Intel(R) Xeon(R) CPU");
     }
 
     #[test]

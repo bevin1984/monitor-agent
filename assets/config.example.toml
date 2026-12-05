@@ -22,11 +22,11 @@ interval_minutes = 1
 # 也可用环境变量 MONITOR_AGENT_LABEL 注入
 label = ""
 
-# ---- HTTP 客户端（代理由 HTTPS_PROXY/HTTP_PROXY/NO_PROXY 环境变量控制）----
+# ---- HTTP 客户端（当前构建未启用代理，HTTPS_PROXY 等环境变量不生效）----
 [network_client]
 connect_timeout_secs = 5    # 连接超时
-request_timeout_secs = 15   # 整体请求超时
-max_retries       = 3       # 瞬态错误重试次数（4xx 不重试）
+request_timeout_secs = 15   # 整体请求超时（不含 DNS 解析）
+max_retries       = 3       # 瞬态错误重试次数（5xx/408/429 重试；3xx 与其余 4xx 不重试、不入补传队列）
 retry_base_delay_ms = 500   # 指数退避基数：500ms×2^n
 
 # ---- 失败重传队列（内存环形缓冲，不落盘）----
@@ -68,4 +68,5 @@ interface_blocklist = ["lo"]   # 可加 "docker0", "veth*", "br-*"
 
 # ---- 日志（输出到 stdout，systemd 自动收进 journald）----
 [logging]
-level = "warn"   # 默认安静：error|warn|info|debug|trace；RUST_LOG 环境变量可覆盖
+level = "warn"   # 默认安静：error|warn|info|debug|trace；命令行 -v/-vv/-vvv 与 RUST_LOG 优先级更高
+                # 注意：RUST_LOG=ureq=debug 会把带 KEY 的请求头写进日志，排障时不要开启

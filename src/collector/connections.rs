@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use serde::Serialize;
+use std::io::{BufRead, BufReader};
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct TcpMetrics {
@@ -11,37 +12,65 @@ pub struct TcpMetrics {
     pub total: u64,
 }
 
+#[inline]
+fn count_tcp_line(line: &str, m: &mut TcpMetrics) {
+    // 零分配提取第 4 列（索引 3）：01=ESTABLISHED, 06=TIME_WAIT, 0A=LISTEN
+    let Some(st) = line.split_ascii_whitespace().nth(3) else {
+        return;
+    };
+    m.total += 1;
+    match st {
+        "01" => m.established += 1,
+        "06" => m.time_wait += 1,
+        "0A" => m.listen += 1,
+        _ => {}
+    }
+}
+
 /// 解析 /proc/net/tcp 或 /proc/net/tcp6 文本（跳过表头，第 4 列为十六进制状态）。
 /// 01=ESTABLISHED, 06=TIME_WAIT, 0A=LISTEN。
 pub fn parse_tcp(text: &str) -> TcpMetrics {
     let mut m = TcpMetrics::default();
     for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        let st = cols[3];
-        m.total += 1;
-        match st {
-            "01" => m.established += 1,
-            "06" => m.time_wait += 1,
-            "0A" => m.listen += 1,
-            _ => {}
-        }
+        count_tcp_line(line, &mut m);
     }
     m
 }
 
+/// 流式解析 /proc/net/tcp*，固定 16 KiB 缓冲复用单行，避免高连接数下 OOM。
+fn read_tcp_file(path: &str, m: &mut TcpMetrics) -> Result<()> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut line = String::with_capacity(256);
+    // 跳过表头
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        count_tcp_line(&line, m);
+    }
+    Ok(())
+}
+
 /// 合并 IPv4(/proc/net/tcp) 与 IPv6(/proc/net/tcp6)。
+/// 单个文件缺失（如关闭 IPv6）时优雅降级；两个文件都不可读时返回错误。
 pub fn read() -> Result<TcpMetrics> {
     let mut m = TcpMetrics::default();
+    let mut any_ok = false;
+    let mut last_err = None;
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let one = parse_tcp(&text);
-            m.established += one.established;
-            m.time_wait += one.time_wait;
-            m.listen += one.listen;
-            m.total += one.total;
+        match read_tcp_file(path, &mut m) {
+            Ok(()) => any_ok = true,
+            Err(e) => last_err = Some((path, e)),
+        }
+    }
+    if !any_ok {
+        if let Some((path, e)) = last_err {
+            return Err(e.context(format!("无法读取 {path}")));
         }
     }
     Ok(m)

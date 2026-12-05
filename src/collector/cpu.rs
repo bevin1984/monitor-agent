@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use serde::Serialize;
+use std::io::{BufRead, BufReader};
 
 #[derive(Debug, Clone, Copy)]
 struct CpuTimes {
@@ -70,14 +71,19 @@ fn parse_cpu_agg(text: &str) -> Result<CpuTimes> {
         anyhow::bail!("/proc/stat 字段不足");
     }
     // idle = idle列(索引3) + iowait列(索引4, 可能不存在)
-    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-    let total: u64 = nums.iter().sum();
+    let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+    // /proc/stat 中 user/nice 已包含 guest/guest_nice（索引 8/9），
+    // 只累加前 8 列（user..steal），避免 KVM 宿主机上重复计入导致使用率高估。
+    let total: u64 = nums.iter().take(8).copied().fold(0u64, u64::saturating_add);
     Ok(CpuTimes { total, idle })
 }
 
 fn read_cpu_times() -> Result<CpuTimes> {
-    let text = std::fs::read_to_string("/proc/stat")?;
-    parse_cpu_agg(&text)
+    let file = std::fs::File::open("/proc/stat")?;
+    let mut reader = BufReader::new(file);
+    let mut first_line = String::with_capacity(128);
+    reader.read_line(&mut first_line)?;
+    parse_cpu_agg(&first_line)
 }
 
 #[cfg(test)]
@@ -86,9 +92,10 @@ mod tests {
 
     #[test]
     fn parse_cpu_agg_sample() {
-        let s = "cpu  3357 0 4313 1362393 12345 0 234 567 0 0\ncpu0 100 0 100 300 0 0 0 0 0 0\n";
+        // 含非零 guest(500) 和 guest_nice(100)，不应重复计入 total
+        let s = "cpu  3357 0 4313 1362393 12345 0 234 567 500 100\ncpu0 100 0 100 300 0 0 0 0 0 0\n";
         let t = parse_cpu_agg(s).unwrap();
-        let total: u64 = 3357 + 0 + 4313 + 1362393 + 12345 + 0 + 234 + 567 + 0 + 0;
+        let total: u64 = 3357 + 0 + 4313 + 1362393 + 12345 + 0 + 234 + 567;
         let idle = 1362393 + 12345;
         assert_eq!(t.total, total);
         assert_eq!(t.idle, idle);

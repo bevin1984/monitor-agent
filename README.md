@@ -29,7 +29,7 @@
 ```json
 {
   "schema_version": 1,
-  "agent_version": "0.1.2",
+  "agent_version": "0.1.3",
   "ts": 1700000000,
   "label": "web-01",
   "host": { "hostname": "...", "machine_id": "...", "os": "Ubuntu 22.04.3 LTS", "cpu_cores": 8, "uptime_secs": 86400 },
@@ -60,11 +60,11 @@ curl -fsSL https://raw.githubusercontent.com/bevin1984/monitor-agent/main/script
 
 RPM 系（CentOS/Anolis/RHEL/Rocky/Alma）：
 ```sh
-sudo dnf install ./monitor-agent-0.1.2-1.x86_64.rpm
+sudo dnf install ./monitor-agent-0.1.3-1.x86_64.rpm
 ```
 DEB 系（Debian/Ubuntu）：
 ```sh
-sudo apt install ./monitor-agent_0.1.2-1_amd64.deb
+sudo apt install ./monitor-agent_0.1.3-1_amd64.deb
 ```
 
 包安装会自动：创建 `monitor-agent` 系统用户、安装配置到 `/etc/monitor-agent/`、`systemctl enable --now`。
@@ -89,8 +89,8 @@ label = "web-01"                 # 自定义标识；为空时回退 hostname
 改配置后 `sudo systemctl restart monitor-agent`。
 
 - 环境变量覆盖（优先级高于配置文件）：`MONITOR_AGENT_KEY`、`MONITOR_AGENT_LABEL`、`MONITOR_AGENT_SERVER_URL`、`MONITOR_AGENT_INTERVAL_MINUTES`
-- 代理出网：设置 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`（在 unit drop-in 加 `Environment=`）
-- 日志级别：`RUST_LOG=info`（默认 warn，成功静默）
+- 代理：当前构建未启用代理支持，`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` 环境变量不生效
+- 日志级别：配置文件 `[logging] level`（默认 warn，成功静默）；命令行 `-v`/`-vv`/`-vvv` 对应 info/debug/trace；`RUST_LOG` 优先级最高（如 `RUST_LOG=info`）。不要设置 `RUST_LOG=ureq=debug`，它会把带 KEY 的请求头写入日志
 
 ## 调试
 
@@ -104,7 +104,7 @@ systemctl status monitor-agent
 
 ## 运维注意事项
 
-- **克隆镜像**：批量克隆的虚机 `/etc/machine-id` 可能相同，导致接收端误判为同一台主机。克隆模板前执行 `rm -f /etc/machine-id && systemd-machine-id-setup` 让其重新生成唯一值；或以 `product_uuid` 为主标识。
+- **克隆镜像**：批量克隆的虚机 `/etc/machine-id` 可能相同，导致接收端误判为同一台主机。克隆模板前执行 `rm -f /etc/machine-id && systemd-machine-id-setup` 让其重新生成唯一值。注意 `product_uuid` 仅 root 可读，标准安装以 `monitor-agent` 用户运行时上报为空，不能作为去重依据。
 - **容器边界**：本 agent 设计安装在物理机/虚机**宿主**上。容器内 `/proc` 未隔离，CPU/内存会反映宿主，不适用于容器内监控。
 - **NTP**：`ts` 取系统时钟，部署机须配置 NTP（chrony/systemd-timesyncd）。
 - **资源占用**：systemd 已设 `MemoryMax=64M`、`Nice=10`、`IOSchedulingClass=idle`、`CPUWeight=20`，agent 永不抢业务资源。
