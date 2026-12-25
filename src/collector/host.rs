@@ -7,7 +7,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize)]
 pub struct HostMetrics {
     pub hostname: String,
-    /// 机器唯一标识（首选），克隆镜像场景需注意去重。
+    /// 机器唯一标识（首选）：配置了 agent.machine_id 时为其值，否则为系统的 /etc/machine-id。
+    /// 克隆镜像场景需注意去重。
     pub machine_id: String,
     /// DMI 产品 UUID（root 可读，作为 machine-id 重复时的辅助）。
     pub product_uuid: String,
@@ -23,12 +24,18 @@ pub struct HostMetrics {
 
 /// 有状态的主机元数据采集器：静态字段仅在启动时读取一次，每周期只刷新 uptime_secs。
 pub struct HostCollector {
+    /// 配置指定的 machine_id；为空表示使用系统值。
+    machine_id_override: String,
     cached: Option<HostMetrics>,
 }
 
 impl HostCollector {
-    pub fn new() -> Self {
-        Self { cached: None }
+    /// `machine_id_override` 为空时上报系统的 machine-id，否则上报该值。
+    pub fn new(machine_id_override: impl Into<String>) -> Self {
+        Self {
+            machine_id_override: machine_id_override.into(),
+            cached: None,
+        }
     }
 
     pub fn collect(&mut self) -> Result<HostMetrics> {
@@ -38,12 +45,25 @@ impl HostCollector {
                 c.clone()
             }
             None => {
-                let fresh = read()?;
+                let mut fresh = read()?;
+                fresh.machine_id = resolve_machine_id(&self.machine_id_override, || {
+                    std::mem::take(&mut fresh.machine_id)
+                });
                 self.cached = Some(fresh.clone());
                 fresh
             }
         };
         Ok(h)
+    }
+}
+
+/// 决定上报的 machine_id：配置值（去空白后非空）优先，否则用系统值。
+pub fn resolve_machine_id(configured: &str, system: impl FnOnce() -> String) -> String {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        system()
+    } else {
+        configured.to_string()
     }
 }
 
@@ -186,6 +206,41 @@ mod tests {
     fn parse_uptime_sample() {
         let s = "1816988.60 72627289.64\n";
         assert_eq!(parse_uptime_text(s).unwrap(), 1816988);
+    }
+
+    #[test]
+    fn resolve_machine_id_prefers_configured_value() {
+        // 配置了非空值 → 用配置值（去掉首尾空白）
+        assert_eq!(
+            resolve_machine_id("  custom-id-01  ", || "system-id".to_string()),
+            "custom-id-01"
+        );
+        // 未配置 / 全是空白 → 用系统值（系统值本身可能为空，原样保留）
+        assert_eq!(
+            resolve_machine_id("", || "system-id".to_string()),
+            "system-id"
+        );
+        assert_eq!(
+            resolve_machine_id("  \n", || "system-id".to_string()),
+            "system-id"
+        );
+        assert_eq!(resolve_machine_id("", String::new), "");
+    }
+
+    #[test]
+    fn host_collector_override_and_fallback() {
+        let system = read().unwrap().machine_id;
+
+        let mut with_override = HostCollector::new("custom-id-02");
+        assert_eq!(with_override.collect().unwrap().machine_id, "custom-id-02");
+        // 第二次采集走缓存，machine_id 保持为配置值
+        assert_eq!(with_override.collect().unwrap().machine_id, "custom-id-02");
+
+        let mut without_override = HostCollector::new("");
+        assert_eq!(without_override.collect().unwrap().machine_id, system);
+
+        let mut blank = HostCollector::new("  ");
+        assert_eq!(blank.collect().unwrap().machine_id, system);
     }
 
     #[test]

@@ -112,12 +112,19 @@ fn is_top_level(name: &str) -> bool {
     Path::new("/sys/block").join(name).exists()
 }
 
+/// 解析 /proc/diskstats 并去掉黑名单中的设备（此处不判断是否为顶层块设备）。
+fn exclude_blocked_devices(text: &str, filters: &CompiledFilters) -> Vec<(String, DiskStat)> {
+    parse_diskstats(text)
+        .into_iter()
+        .filter(|(name, _)| !filters.device_block.is_match(name))
+        .collect()
+}
+
 /// 读取当前各顶层设备的累计统计（不含时间戳）。
 fn snapshot(filters: &CompiledFilters) -> Result<HashMap<String, DiskStat>> {
     let text = std::fs::read_to_string("/proc/diskstats")?;
-    Ok(parse_diskstats(&text)
+    Ok(exclude_blocked_devices(&text, filters)
         .into_iter()
-        .filter(|(name, _)| !filters.device_block.is_match(name))
         .filter(|(name, _)| is_top_level(name))
         .collect())
 }
@@ -137,6 +144,26 @@ mod tests {
         assert_eq!(sda.1.sectors_read, 2000);
         assert_eq!(sda.1.writes_completed, 50);
         assert_eq!(sda.1.sectors_written, 1000);
+    }
+
+    #[test]
+    fn default_blocklist_skips_emmc_boot_partitions() {
+        // 模拟 RK3506 网关的 /proc/diskstats（节选）：eMMC 本体、两个启动分区、一个普通分区
+        let s = " 179       0 mmcblk0 100 5 2000 500 50 2 1000 200 0 100 0 0 0 0\n\
+                 179       8 mmcblk0boot0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+                 179      16 mmcblk0boot1 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+                 179       1 mmcblk0p1 10 0 100 50 5 0 50 10 0 50 0 0 0 0\n";
+        let f = Config::default().compiled_filters().unwrap();
+        let mut names: Vec<String> = exclude_blocked_devices(s, &f)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        names.sort();
+        // 启动分区被排除；分区 mmcblk0p1 由后续的"顶层块设备"判断处理
+        assert_eq!(
+            names,
+            vec!["mmcblk0".to_string(), "mmcblk0p1".to_string()]
+        );
     }
 
     #[test]

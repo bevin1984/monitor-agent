@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Lightweight server resource monitoring agent that collects metrics and pushes JSON to a receiver."
 license = "MIT"

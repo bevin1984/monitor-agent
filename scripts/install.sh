@@ -40,12 +40,13 @@ if [ -z "$KEY" ]; then
   exit 1
 fi
 
-# 识别架构
+# 识别架构（32 位 ARM 为 armv7 硬浮点，只提供 deb 包；不支持 armv6 及更早的 32 位 ARM）
 ARCH=$(uname -m)
 case "$ARCH" in
   x86_64|amd64)  RUST_ARCH="x86_64";  DEB_ARCH="amd64" ;;
   aarch64|arm64) RUST_ARCH="aarch64"; DEB_ARCH="arm64" ;;
-  *) echo "错误：不支持的架构 $ARCH" >&2; exit 1 ;;
+  armv7l|armv8l) RUST_ARCH="";        DEB_ARCH="armhf" ;;
+  *) echo "错误：不支持的架构 $ARCH（支持 x86_64、aarch64、armv7l/armv8l）" >&2; exit 1 ;;
 esac
 
 # 识别发行版/包类型
@@ -57,6 +58,10 @@ elif [ -f /etc/redhat-release ] || grep -qiE '^(ID|ID_LIKE)=.*(rhel|centos|rocky
 fi
 if [ -z "$PKG_TYPE" ]; then
   echo "错误：无法识别发行版（仅支持 rpm/deb 系）" >&2
+  exit 1
+fi
+if [ "$PKG_TYPE" = "rpm" ] && [ -z "$RUST_ARCH" ]; then
+  echo "错误：32 位 ARM（$ARCH）只提供 deb 包，不支持 rpm 系发行版" >&2
   exit 1
 fi
 

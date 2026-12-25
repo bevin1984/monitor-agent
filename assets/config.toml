@@ -11,6 +11,7 @@ tls_skip_verify = false          # 应急跳过证书校验（不推荐）
 [agent]
 interval_minutes = 1
 label = ""                        # 服务器自定义标识；为空时回退 hostname
+machine_id = ""                   # 自定义机器标识；为空时取系统 /etc/machine-id
 
 [network_client]
 connect_timeout_secs = 5
@@ -42,11 +43,11 @@ fstype_blocklist = [
 
 [collect.disk_io]
 enabled         = true
-device_blocklist = ["loop*", "ram*"]
+device_blocklist = ["loop*", "ram*", "mmcblk*boot*", "mmcblk*rpmb"]
 
 [collect.network]
 enabled            = true
-interface_blocklist = ["lo"]
+interface_blocklist = ["lo", "can*", "tunl*", "sit*", "ip*vti*", "ip6tnl*"]
 
 [logging]
 level = "warn"   # error|warn|info|debug|trace；RUST_LOG 可覆盖

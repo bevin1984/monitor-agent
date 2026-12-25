@@ -73,7 +73,7 @@ impl Collector {
             filters: cfg.compiled_filters()?,
             cfg: cfg.collect.clone(),
             label,
-            host: host::HostCollector::new(),
+            host: host::HostCollector::new(cfg.agent.machine_id.clone()),
             cpu: cpu::CpuCollector::new(),
             disk_io: diskio::DiskIoCollector::new(),
             network: network::NetworkCollector::new(),
@@ -205,5 +205,20 @@ mod tests {
         let mut c = Collector::new(&cfg).unwrap();
         let s = c.collect();
         assert!(!s.label.is_empty()); // label 空 → 回退 hostname
+    }
+
+    #[test]
+    fn machine_id_from_config_or_system() {
+        // 未配置 → 上报系统 machine-id
+        let mut cfg = Config::default();
+        let mut c = Collector::new(&cfg).unwrap();
+        let s = c.collect();
+        assert_eq!(s.host.as_ref().unwrap().machine_id, host::read().unwrap().machine_id);
+
+        // 配置了 → 上报配置值
+        cfg.agent.machine_id = "custom-id-03".to_string();
+        let mut c = Collector::new(&cfg).unwrap();
+        let s = c.collect();
+        assert_eq!(s.host.as_ref().unwrap().machine_id, "custom-id-03");
     }
 }

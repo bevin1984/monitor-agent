@@ -21,6 +21,13 @@ interval_minutes = 1
 # 服务器自定义标识，随每条上报带出，便于接收端区分主机；为空时回退 hostname
 # 也可用环境变量 MONITOR_AGENT_LABEL 注入
 label = ""
+# 自定义 machine_id：非空时上报的 host.machine_id 用该值，不再取系统的 /etc/machine-id
+# （为空时取 /etc/machine-id，其次 /var/lib/dbus/machine-id）。适用于系统没有 machine-id
+# （容器、精简系统）或克隆镜像导致重复的情况。每台机器必须唯一且保持不变，
+# 修改后接收端会把它当成一台新主机。长度必须正好 32 个字符（与系统 machine-id 等长），
+# 不足或超出都会拒绝启动。
+# 也可用环境变量 MONITOR_AGENT_MACHINE_ID 注入
+machine_id = ""
 
 # ---- HTTP 客户端（当前构建未启用代理，HTTPS_PROXY 等环境变量不生效）----
 [network_client]
@@ -56,15 +63,19 @@ fstype_blocklist = [
   "fuse.gvfsd-fuse", "none",
 ]
 
-# 磁盘读写：默认统计 /sys/block 下全部顶层块设备（含 dm/md/nvme/sd/vd/xvd）
+# 磁盘读写：默认统计 /sys/block 下全部顶层块设备（含 dm/md/nvme/sd/vd/mmcblk/xvd）
 [collect.disk_io]
 enabled         = true
-device_blocklist = ["loop*", "ram*"]
+# 设备黑名单（glob）：loop*/ram* 是回环与内存盘；mmcblk*boot*/mmcblk*rpmb 是 eMMC 的
+# 启动分区与安全存储分区，不承载业务读写（嵌入式设备常见）
+device_blocklist = ["loop*", "ram*", "mmcblk*boot*", "mmcblk*rpmb"]
 
-# 网络带宽：自动采集所有非 lo 网卡
+# 网络带宽：自动采集除黑名单外的所有网卡
 [collect.network]
 enabled            = true
-interface_blocklist = ["lo"]   # 可加 "docker0", "veth*", "br-*"
+# 网卡黑名单（glob）：lo 是本地回环；can* 是 CAN 总线接口；
+# tunl*/sit*/ip*vti*/ip6tnl* 是内核加载隧道模块时自建的占位接口，默认不承载流量
+interface_blocklist = ["lo", "can*", "tunl*", "sit*", "ip*vti*", "ip6tnl*"]   # 可加 "docker0", "veth*", "br-*"
 
 # ---- 日志（输出到 stdout，systemd 自动收进 journald）----
 [logging]

@@ -551,13 +551,23 @@ mod tests {
         let mut r = reporter(&mock.url, 5, 60_000);
         let stop = Arc::new(AtomicBool::new(false));
         let setter = Arc::clone(&stop);
+        let hits = Arc::clone(&mock.hits);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            // 等 mock 确实收到第一个请求再发退出信号：若信号抢在请求之前到达，
+            // agent 会按设计直接放弃上报（0 次请求），断言就失去了判别力
+            while hits.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             setter.store(true, Ordering::SeqCst);
         });
         let started = std::time::Instant::now();
         r.send(&snapshot(), &stop);
-        assert!(started.elapsed() < Duration::from_secs(5), "退避应被退出信号打断");
+        // 退避时长是 60 秒：若不可中断，这里至少要等满 60 秒。上限取一半并留出余量，
+        // 以免在 qemu 等慢速模拟环境里（多线程调度慢）误报
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "退避应被退出信号打断"
+        );
         assert_eq!(mock.hits(), 1);
         assert_eq!(r.queued(), 0, "退出中不应再入队");
     }

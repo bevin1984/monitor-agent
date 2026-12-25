@@ -29,7 +29,7 @@
 ```json
 {
   "schema_version": 1,
-  "agent_version": "0.1.3",
+  "agent_version": "0.1.4",
   "ts": 1700000000,
   "label": "web-01",
   "host": { "hostname": "...", "machine_id": "...", "os": "Ubuntu 22.04.3 LTS", "cpu_cores": 8, "uptime_secs": 86400 },
@@ -54,17 +54,23 @@
 curl -fsSL https://raw.githubusercontent.com/bevin1984/monitor-agent/main/scripts/install.sh | sh -s -- --key <你的KEY> --label web-01
 ```
 
-可选：`--url <接收端URL>`、`--version <ver|latest>`。脚本自动识别发行版与架构。
+可选：`--url <接收端URL>`、`--version <ver|latest>`。脚本自动识别发行版与架构（x86_64、aarch64、armv7l/armv8l）。
+
+32 位 ARM 设备（如 RK3506 网关）如果访问 GitHub 不稳定，可以先在别的机器上下载 `monitor-agent_<ver>-1_armhf.deb` 再拷到设备上，按下面的"包安装"方式安装。
 
 ### 包安装
 
 RPM 系（CentOS/Anolis/RHEL/Rocky/Alma）：
 ```sh
-sudo dnf install ./monitor-agent-0.1.3-1.x86_64.rpm
+sudo dnf install ./monitor-agent-0.1.4-1.x86_64.rpm
 ```
 DEB 系（Debian/Ubuntu）：
 ```sh
-sudo apt install ./monitor-agent_0.1.3-1_amd64.deb
+sudo apt install ./monitor-agent_0.1.4-1_amd64.deb
+```
+armhf（32 位 ARM 硬浮点，ARMv7 及以上，仅提供 deb）：
+```sh
+sudo apt install ./monitor-agent_0.1.4-1_armhf.deb
 ```
 
 包安装会自动：创建 `monitor-agent` 系统用户、安装配置到 `/etc/monitor-agent/`、`systemctl enable --now`。
@@ -84,11 +90,13 @@ tls_skip_verify = false
 [agent]
 interval_minutes = 1             # 采集推送频率（分钟）
 label = "web-01"                 # 自定义标识；为空时回退 hostname
+machine_id = ""                  # 自定义机器标识；为空时取系统 /etc/machine-id
 ```
 
 改配置后 `sudo systemctl restart monitor-agent`。
 
-- 环境变量覆盖（优先级高于配置文件）：`MONITOR_AGENT_KEY`、`MONITOR_AGENT_LABEL`、`MONITOR_AGENT_SERVER_URL`、`MONITOR_AGENT_INTERVAL_MINUTES`
+- 环境变量覆盖（优先级高于配置文件）：`MONITOR_AGENT_KEY`、`MONITOR_AGENT_LABEL`、`MONITOR_AGENT_MACHINE_ID`、`MONITOR_AGENT_SERVER_URL`、`MONITOR_AGENT_INTERVAL_MINUTES`
+- 自定义 machine_id：系统没有 `/etc/machine-id`（容器、精简系统），或克隆镜像导致重复时，在 `[agent]` 里设置 `machine_id`。**配置值优先于系统值**，留空则取系统值；长度必须正好 32 个字符，每台机器必须唯一且保持不变，修改后接收端会把它当成一台新主机
 - 代理：当前构建未启用代理支持，`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` 环境变量不生效
 - 日志级别：配置文件 `[logging] level`（默认 warn，成功静默）；命令行 `-v`/`-vv`/`-vvv` 对应 info/debug/trace；`RUST_LOG` 优先级最高（如 `RUST_LOG=info`）。不要设置 `RUST_LOG=ureq=debug`，它会把带 KEY 的请求头写入日志
 
@@ -104,7 +112,7 @@ systemctl status monitor-agent
 
 ## 运维注意事项
 
-- **克隆镜像**：批量克隆的虚机 `/etc/machine-id` 可能相同，导致接收端误判为同一台主机。克隆模板前执行 `rm -f /etc/machine-id && systemd-machine-id-setup` 让其重新生成唯一值。注意 `product_uuid` 仅 root 可读，标准安装以 `monitor-agent` 用户运行时上报为空，不能作为去重依据。
+- **克隆镜像**：批量克隆的虚机 `/etc/machine-id` 可能相同，导致接收端误判为同一台主机。克隆模板前执行 `rm -f /etc/machine-id && systemd-machine-id-setup` 让其重新生成唯一值；不便重新生成时，也可以在 agent 配置里为每台机器设置不同的 `agent.machine_id`。注意 `product_uuid` 仅 root 可读，标准安装以 `monitor-agent` 用户运行时上报为空，不能作为去重依据。
 - **容器边界**：本 agent 设计安装在物理机/虚机**宿主**上。容器内 `/proc` 未隔离，CPU/内存会反映宿主，不适用于容器内监控。
 - **NTP**：`ts` 取系统时钟，部署机须配置 NTP（chrony/systemd-timesyncd）。
 - **资源占用**：systemd 已设 `MemoryMax=64M`、`Nice=10`、`IOSchedulingClass=idle`、`CPUWeight=20`，agent 永不抢业务资源。
@@ -118,7 +126,27 @@ cargo generate-rpm    # → target/generate-rpm/monitor-agent-<ver>-1.x86_64.rpm
 cargo deb --no-build  # → target/debian/monitor-agent_<ver>-1_amd64.deb
 ```
 
-arm64：`rustup target add aarch64-unknown-linux-gnu` 后给上述命令加 `--target aarch64-unknown-linux-gnu`。
+arm64（aarch64，deb 和 rpm）与 armhf（32 位 ARM 硬浮点，ARMv7 及以上，如 RK3506 网关，仅 deb）用交叉编译。先装交叉编译器和 Rust 目标平台，再用环境变量指定链接器：
+
+```sh
+sudo apt install gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+rustup target add aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+cargo build --release --target aarch64-unknown-linux-gnu
+cargo deb --no-build --target aarch64-unknown-linux-gnu  # → target/aarch64-unknown-linux-gnu/debian/monitor-agent_<ver>-1_arm64.deb
+CROSS_OBJDUMP=aarch64-linux-gnu-objdump cargo generate-rpm --target aarch64-unknown-linux-gnu --auto-req scripts/rpm-find-requires-cross.sh
+                                                          # → target/aarch64-unknown-linux-gnu/generate-rpm/monitor-agent-<ver>-1.aarch64.rpm
+
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+cargo build --release --target armv7-unknown-linux-gnueabihf
+cargo deb --no-build --target armv7-unknown-linux-gnueabihf  # → target/armv7-unknown-linux-gnueabihf/debian/monitor-agent_<ver>-1_armhf.deb
+```
+
+- 链接器用环境变量指定，不要写进仓库的 `.cargo/config.toml`：该设置对同架构机器上的原生构建同样生效，会导致在那里找不到链接器。
+- 交叉打 rpm 必须带 `--auto-req scripts/rpm-find-requires-cross.sh`。`cargo generate-rpm` 自带的依赖探测基于 `ldd`，不认识其他架构的二进制，打出的 rpm 没有 glibc 版本依赖，在 glibc 过旧的系统上能装上却跑不起来。
+
+编出的二进制要求目标机的 glibc 不高于构建所用工具链的 glibc 版本，各架构的包都一样：要支持 Ubuntu 22.04（glibc 2.35）这类系统，请在 Ubuntu 22.04 上构建。在更新的发行版上构建出的包要求的 glibc 版本更高（例如 x86_64 包在 Ubuntu 26.04 上构建要求 glibc >= 2.34），不一定能在较老的系统上运行。
 
 ## 资源占用对比
 

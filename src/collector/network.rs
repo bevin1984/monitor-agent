@@ -106,12 +106,17 @@ fn parse_net_dev(text: &str) -> Vec<(String, NetStat)> {
     out
 }
 
-fn snapshot(filters: &CompiledFilters) -> Result<HashMap<String, NetStat>> {
-    let text = std::fs::read_to_string("/proc/net/dev")?;
-    Ok(parse_net_dev(&text)
+/// 解析 /proc/net/dev 并去掉黑名单中的网卡。
+fn select_interfaces(text: &str, filters: &CompiledFilters) -> HashMap<String, NetStat> {
+    parse_net_dev(text)
         .into_iter()
         .filter(|(iface, _)| !filters.interface_block.is_match(iface))
-        .collect())
+        .collect()
+}
+
+fn snapshot(filters: &CompiledFilters) -> Result<HashMap<String, NetStat>> {
+    let text = std::fs::read_to_string("/proc/net/dev")?;
+    Ok(select_interfaces(&text, filters))
 }
 
 /// 通过 getifaddrs 获取各网卡 IPv4/IPv6 地址（过滤链路本地），返回 iface -> (ipv4, ipv6)。
@@ -198,6 +203,33 @@ face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs
         let eth0 = v.iter().find(|(n, _)| n == "eth0").unwrap();
         assert_eq!(eth0.1.rx_bytes, 67890);
         assert_eq!(eth0.1.tx_bytes, 98765);
+    }
+
+    #[test]
+    fn default_blocklist_skips_can_and_tunnel_interfaces() {
+        // 模拟 RK3506 网关的网卡清单（每个接口两行表头之后一行，只保留解析会用到的列）
+        let header = "Inter-|   Receive                                                |  Transmit\n\
+                      face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n";
+        let row = |name: &str| format!("{name}: 12345 100 0 0 0 0 0 0 67890 300 0 0 0 0 0 0\n");
+        let text = [
+            "lo", "can0", "can1", "eth0", "eth1", "tunl0", "ip_vti0", "ip6_vti0", "sit0",
+            "ip6tnl0", "usb0", "wlan0", "wlan1", "ztif3px77s",
+        ]
+        .iter()
+        .fold(header.to_string(), |acc, n| acc + &row(n));
+
+        let f = Config::default().compiled_filters().unwrap();
+        let mut names: Vec<String> = select_interfaces(&text, &f)
+            .into_keys()
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["eth0", "eth1", "usb0", "wlan0", "wlan1", "ztif3px77s"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
