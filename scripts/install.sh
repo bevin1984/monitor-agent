@@ -91,18 +91,27 @@ else
 fi
 
 echo "==> 安装包（$PKG_TYPE）"
+# 先用包管理器安装（能自动补依赖），失败时退回到直接安装。
+# 包管理器可能因为与本报无关的原因失败：例如机器上其他软件源（如 adoptium）的元数据下载出错，
+# 或本地软件源列表缺失。本包只依赖基础系统里已有的 libc、libgcc、systemd，直接安装一般都能成功。
+# 标准输出被丢弃是为了不刷屏；错误信息仍会显示，失败时下面会给出提示。
 if [ "$PKG_TYPE" = "deb" ]; then
-  if command -v apt-get >/dev/null 2>&1; then
-    apt-get install -y "$PKG" >/dev/null
+  if command -v apt-get >/dev/null 2>&1 && apt-get install -y "$PKG" >/dev/null; then
+    :
   else
-    dpkg -i "$PKG" || apt-get install -fy >/dev/null
+    echo "==> apt 安装失败，改为直接安装"
+    dpkg -i "$PKG" || {
+      command -v apt-get >/dev/null 2>&1 && apt-get install -fy >/dev/null
+      dpkg -i "$PKG"
+    }
   fi
 else
-  if command -v dnf >/dev/null 2>&1; then
-    dnf install -y "$PKG" >/dev/null
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y "$PKG" >/dev/null
+  if command -v dnf >/dev/null 2>&1 && dnf install -y "$PKG" >/dev/null; then
+    :
+  elif command -v yum >/dev/null 2>&1 && yum install -y "$PKG" >/dev/null; then
+    :
   else
+    echo "==> dnf/yum 安装失败，改为直接安装"
     rpm -Uvh "$PKG"
   fi
 fi
