@@ -45,7 +45,7 @@ systemctl daemon-reload
 systemctl enable monitor-agent
 systemctl restart monitor-agent'''
 pre_uninstall_script = '''if [ "$1" = "0" ]; then systemctl --no-reload disable --now monitor-agent >/dev/null 2>&1 || :; fi'''
-post_uninstall_script = '''if [ "$1" = "0" ]; then systemctl daemon-reload || :; fi'''
+post_uninstall_script = '''if [ "$1" = "0" ]; then systemctl daemon-reload || :; rmdir /etc/monitor-agent 2>/dev/null || :; fi'''
 
 [package.metadata.generate-rpm.requires]
 systemd = ">= 239"

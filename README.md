@@ -75,6 +75,8 @@ sudo apt install ./monitor-agent_0.1.4-1_armhf.deb
 
 包安装会自动：创建 `monitor-agent` 系统用户、安装配置到 `/etc/monitor-agent/`、`systemctl enable --now`。
 
+各架构的包对 glibc 的要求：x86_64 与 arm64 为 **>= 2.28**（RHEL 8 家族及更新的系统），armhf 为 **>= 2.34**（Ubuntu 22.04 及更新的系统）。
+
 ## 配置
 
 配置文件 `/etc/monitor-agent/config.toml`（升级不覆盖本地修改），完整字段见 `/etc/monitor-agent/config.example.toml`。关键项：
@@ -113,6 +115,7 @@ systemctl status monitor-agent
 ## 运维注意事项
 
 - **克隆镜像**：批量克隆的虚机 `/etc/machine-id` 可能相同，导致接收端误判为同一台主机。克隆模板前执行 `rm -f /etc/machine-id && systemd-machine-id-setup` 让其重新生成唯一值；不便重新生成时，也可以在 agent 配置里为每台机器设置不同的 `agent.machine_id`。注意 `product_uuid` 仅 root 可读，标准安装以 `monitor-agent` 用户运行时上报为空，不能作为去重依据。
+- **RHEL 8 家族（systemd 239）**：单元文件里三个较新的加固选项（`ProtectKernelLogs`、`ProtectClock`、`ProtectHostname`）会被忽略，日志里会有对应的 `Unknown lvalue` 提示，不影响运行。
 - **容器边界**：本 agent 设计安装在物理机/虚机**宿主**上。容器内 `/proc` 未隔离，CPU/内存会反映宿主，不适用于容器内监控。
 - **NTP**：`ts` 取系统时钟，部署机须配置 NTP（chrony/systemd-timesyncd）。
 - **资源占用**：systemd 已设 `MemoryMax=64M`、`Nice=10`、`IOSchedulingClass=idle`、`CPUWeight=20`，agent 永不抢业务资源。
@@ -120,33 +123,33 @@ systemctl status monitor-agent
 
 ## 构建
 
+x86_64 与 arm64 的发布包必须在 RHEL 8 家族（glibc 2.28）的环境里构建，才能装进 RHEL/Anolis/Rocky/Alma 8 和 9、Debian 10+、Ubuntu 20.04+。用仓库里的脚本构建：
+
 ```sh
-cargo build --release && strip -s target/release/monitor-agent
-cargo generate-rpm    # → target/generate-rpm/monitor-agent-<ver>-1.x86_64.rpm
-cargo deb --no-build  # → target/debian/monitor-agent_<ver>-1_amd64.deb
+cargo install --locked cargo-deb cargo-generate-rpm   # 打包工具
+sudo apt install gcc-aarch64-linux-gnu                 # 仅构建 arm64 时需要
+scripts/build-el8.sh                                   # 两个架构都构建；也可以只传 x86_64 或 aarch64
 ```
 
-arm64（aarch64，deb 和 rpm）与 armhf（32 位 ARM 硬浮点，ARMv7 及以上，如 RK3506 网关，仅 deb）用交叉编译。先装交叉编译器和 Rust 目标平台，再用环境变量指定链接器：
+脚本在用户命名空间里 chroot 进 Anolis OS 8.10 的根文件系统完成构建和测试，不需要 root 或 docker。首次运行会下载镜像（约 80 MB/架构）并安装编译器，缓存在 `~/.cache/monitor-agent-el8`。产物：
+
+- x86_64：`target/generate-rpm/monitor-agent-<ver>-1.x86_64.rpm`、`target/debian/monitor-agent_<ver>-1_amd64.deb`
+- arm64：`target/aarch64-unknown-linux-gnu/generate-rpm/monitor-agent-<ver>-1.aarch64.rpm`、`target/aarch64-unknown-linux-gnu/debian/monitor-agent_<ver>-1_arm64.deb`
+
+不要直接在本机 `cargo build` 后打包 x86_64 / arm64：那样编出的二进制要求的是本机的 glibc 版本（例如 Ubuntu 22.04 上是 2.35），在较老的系统上 `dnf` / `rpm` 会因为缺少 `GLIBC_2.3x` 依赖而拒绝安装。
+
+armhf（32 位 ARM 硬浮点，ARMv7 及以上，如 RK3506 网关，仅 deb）：
 
 ```sh
-sudo apt install gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
-rustup target add aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
-
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-cargo build --release --target aarch64-unknown-linux-gnu
-cargo deb --no-build --target aarch64-unknown-linux-gnu  # → target/aarch64-unknown-linux-gnu/debian/monitor-agent_<ver>-1_arm64.deb
-CROSS_OBJDUMP=aarch64-linux-gnu-objdump cargo generate-rpm --target aarch64-unknown-linux-gnu --auto-req scripts/rpm-find-requires-cross.sh
-                                                          # → target/aarch64-unknown-linux-gnu/generate-rpm/monitor-agent-<ver>-1.aarch64.rpm
-
+sudo apt install gcc-arm-linux-gnueabihf
+rustup target add armv7-unknown-linux-gnueabihf
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
 cargo build --release --target armv7-unknown-linux-gnueabihf
 cargo deb --no-build --target armv7-unknown-linux-gnueabihf  # → target/armv7-unknown-linux-gnueabihf/debian/monitor-agent_<ver>-1_armhf.deb
 ```
 
 - 链接器用环境变量指定，不要写进仓库的 `.cargo/config.toml`：该设置对同架构机器上的原生构建同样生效，会导致在那里找不到链接器。
-- 交叉打 rpm 必须带 `--auto-req scripts/rpm-find-requires-cross.sh`。`cargo generate-rpm` 自带的依赖探测基于 `ldd`，不认识其他架构的二进制，打出的 rpm 没有 glibc 版本依赖，在 glibc 过旧的系统上能装上却跑不起来。
-
-编出的二进制要求目标机的 glibc 不高于构建所用工具链的 glibc 版本，各架构的包都一样：要支持 Ubuntu 22.04（glibc 2.35）这类系统，请在 Ubuntu 22.04 上构建。在更新的发行版上构建出的包要求的 glibc 版本更高（例如 x86_64 包在 Ubuntu 26.04 上构建要求 glibc >= 2.34），不一定能在较老的系统上运行。
+- armhf 包在 Ubuntu 22.04 上构建，要求目标机 glibc >= 2.34；在更新的发行版上构建的包不一定能在 Ubuntu 22.04 设备上运行。
 
 ## 资源占用对比
 
