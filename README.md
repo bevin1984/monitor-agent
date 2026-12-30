@@ -29,7 +29,7 @@
 ```json
 {
   "schema_version": 1,
-  "agent_version": "0.1.4",
+  "agent_version": "0.1.5",
   "ts": 1700000000,
   "label": "web-01",
   "host": { "hostname": "...", "machine_id": "...", "os": "Ubuntu 22.04.3 LTS", "cpu_cores": 8, "uptime_secs": 86400 },
@@ -56,28 +56,46 @@ curl -fsSL https://raw.githubusercontent.com/bevin1984/monitor-agent/main/script
 
 `--key` 和 `--url` 一般都要带：包内自带的配置里这两项是占位值，agent 发现 key 仍是占位值会拒绝运行。`--url` 可以省略的两种情况：设置了环境变量 `MONITOR_AGENT_SERVER_URL`，或装完后自己改 `/etc/monitor-agent/config.toml` 里的 `url`。`--label` 可选。
 
-安装指定版本时加 `--version <ver>`（默认 `latest`）。脚本自动识别发行版与架构（x86_64、aarch64、armv7l/armv8l）。
+安装指定版本时加 `--version <ver>`（默认 `latest`）。脚本自动识别发行版与架构（x86_64、aarch64、armv7l/armv8l），CentOS / RHEL 7 也可以直接用。
 
-32 位 ARM 设备（如 RK3506 网关）如果访问 GitHub 不稳定，可以先在别的机器上下载 `monitor-agent_<ver>-1_armhf.deb` 再拷到设备上，按下面的"包安装"方式安装；包安装不会写入 key 和地址，装完后按"配置"一节修改 `config.toml` 并重启服务。
+32 位 ARM 设备（如 RK3506 网关）如果访问 GitHub 不稳定，可以先在别的机器上下载 `monitor-agent-armhf.deb` 再拷到设备上，按下面的"包安装"方式安装。
 
 ### 包安装
 
-RPM 系（CentOS/Anolis/RHEL/Rocky/Alma）：
+从 [Releases](https://github.com/bevin1984/monitor-agent/releases) 下载，下面的文件名就是 Release 页面上的名字。
+
+RPM 系（CentOS/Anolis/RHEL/Rocky/Alma；CentOS / RHEL 7 把 `dnf` 换成 `yum`）：
 ```sh
-sudo dnf install ./monitor-agent-0.1.4-1.x86_64.rpm
+sudo dnf install ./monitor-agent-x86_64.rpm
 ```
 DEB 系（Debian/Ubuntu）：
 ```sh
-sudo apt install ./monitor-agent_0.1.4-1_amd64.deb
+sudo apt install ./monitor-agent-amd64.deb
+```
+arm64（aarch64，Debian/Ubuntu）：
+```sh
+sudo apt install ./monitor-agent-arm64.deb
 ```
 armhf（32 位 ARM 硬浮点，ARMv7 及以上，仅提供 deb）：
 ```sh
-sudo apt install ./monitor-agent_0.1.4-1_armhf.deb
+sudo apt install ./monitor-agent-armhf.deb
 ```
 
-包安装会自动：创建 `monitor-agent` 系统用户、安装配置到 `/etc/monitor-agent/`、`systemctl enable --now`。
+包安装会自动：创建 `monitor-agent` 系统用户、安装配置到 `/etc/monitor-agent/`、`systemctl enable --now`。包安装不会写入 key 和地址，装完后按"配置"一节修改 `config.toml` 并重启服务。
 
-各架构的包对 glibc 的要求：x86_64 与 arm64 为 **>= 2.28**（RHEL 8 家族及更新的系统），armhf 为 **>= 2.34**（Ubuntu 22.04 及更新的系统）。
+各架构的包对 glibc 的要求：x86_64 为 **>= 2.17**（CentOS / RHEL 7 及更新的系统），arm64 为 **>= 2.28**（RHEL 8 家族及更新的系统），armhf 为 **>= 2.34**（Ubuntu 22.04 及更新的系统）。
+
+### CentOS / RHEL 7
+
+CentOS / RHEL 7 的 glibc 是 2.17、systemd 是 219、rpm 是 4.11。x86_64 的包以 CentOS 7.9 的 glibc 为基线链接，rpm 内部用 xz 压缩（CentOS 7 的 rpm 不认识较新的 zstd 格式），对 systemd 只要求 219 以上。新老系统用的是同一个包，安装方式没有区别。
+
+systemd 219 不认识单元文件里较新的加固选项，日志里会有 `Unknown lvalue` 或 `Failed to parse … ignoring` 的提示，不影响运行。在 systemd 219 上**不生效**的设置：
+
+- 文件系统保护：`ProtectSystem=strict`（219 不认识 `strict` 这个取值），以及 `ProtectKernelTunables`、`ProtectKernelModules`、`ProtectKernelLogs`、`ProtectControlGroups`、`ProtectClock`、`ProtectHostname`
+- 系统调用与内核限制：`SystemCallFilter`、`RestrictNamespaces`、`LockPersonality`、`RestrictRealtime`、`RestrictSUIDSGID`
+- 资源限制：`MemoryMax`、`CPUWeight`
+
+其余加固照常生效：以 `monitor-agent` 用户运行、`NoNewPrivileges`、清空 `CapabilityBoundingSet`、`ProtectHome`、`PrivateTmp`、`PrivateDevices`、`RestrictAddressFamilies`，以及 `Nice`、`IOSchedulingClass`。
 
 ## 配置
 
@@ -118,27 +136,25 @@ systemctl status monitor-agent
 
 - **克隆镜像**：批量克隆的虚机 `/etc/machine-id` 可能相同，导致接收端误判为同一台主机。克隆模板前执行 `rm -f /etc/machine-id && systemd-machine-id-setup` 让其重新生成唯一值；不便重新生成时，也可以在 agent 配置里为每台机器设置不同的 `agent.machine_id`。注意 `product_uuid` 仅 root 可读，标准安装以 `monitor-agent` 用户运行时上报为空，不能作为去重依据。
 - **RHEL 8 家族（systemd 239）**：单元文件里三个较新的加固选项（`ProtectKernelLogs`、`ProtectClock`、`ProtectHostname`）会被忽略，日志里会有对应的 `Unknown lvalue` 提示，不影响运行。
+- **CentOS / RHEL 7（systemd 219）**：多数加固选项和资源限制被忽略，日志里会有十几条 `Unknown lvalue` 提示，不影响运行。哪些设置生效见上面"CentOS / RHEL 7"一节。
 - **容器边界**：本 agent 设计安装在物理机/虚机**宿主**上。容器内 `/proc` 未隔离，CPU/内存会反映宿主，不适用于容器内监控。
 - **NTP**：`ts` 取系统时钟，部署机须配置 NTP（chrony/systemd-timesyncd）。
-- **资源占用**：systemd 已设 `MemoryMax=64M`、`Nice=10`、`IOSchedulingClass=idle`、`CPUWeight=20`，agent 永不抢业务资源。
+- **资源占用**：systemd 已设 `MemoryMax=64M`、`Nice=10`、`IOSchedulingClass=idle`、`CPUWeight=20`，agent 永不抢业务资源。CentOS / RHEL 7 的 systemd 219 不支持 `MemoryMax` 和 `CPUWeight`，这两项在那里不生效。
 - **卸载**：`dnf remove monitor-agent` / `apt remove monitor-agent`（不删用户与配置，留给管理员）。
 
 ## 构建
 
-x86_64 与 arm64 的发布包必须在 RHEL 8 家族（glibc 2.28）的环境里构建，才能装进 RHEL/Anolis/Rocky/Alma 8 和 9、Debian 10+、Ubuntu 20.04+。用仓库里的脚本构建：
+不要直接在本机 `cargo build` 后打包：那样编出的二进制要求的是本机的 glibc 版本（例如 Ubuntu 22.04 上是 2.35），在较老的系统上 `dnf` / `rpm` 会因为缺少 `GLIBC_2.3x` 依赖而拒绝安装。用仓库里的脚本构建，它们各自以对应的老系统为基线链接：
 
 ```sh
 cargo install --locked cargo-deb cargo-generate-rpm   # 打包工具
 sudo apt install gcc-aarch64-linux-gnu                 # 仅构建 arm64 时需要
-scripts/build-el8.sh                                   # 两个架构都构建；也可以只传 x86_64 或 aarch64
+scripts/build-el7.sh                                   # x86_64：rpm + deb，以 CentOS 7.9 为基线（glibc 2.17）
+scripts/build-el8.sh                                   # arm64：rpm + deb，以 RHEL 8 为基线（glibc 2.28）
 ```
 
-脚本在用户命名空间里 chroot 进 Anolis OS 8.10 的根文件系统完成构建和测试，不需要 root 或 docker。首次运行会下载镜像（约 80 MB/架构）并安装编译器，缓存在 `~/.cache/monitor-agent-el8`。产物：
-
-- x86_64：`target/generate-rpm/monitor-agent-<ver>-1.x86_64.rpm`、`target/debian/monitor-agent_<ver>-1_amd64.deb`
-- arm64：`target/aarch64-unknown-linux-gnu/generate-rpm/monitor-agent-<ver>-1.aarch64.rpm`、`target/aarch64-unknown-linux-gnu/debian/monitor-agent_<ver>-1_arm64.deb`
-
-不要直接在本机 `cargo build` 后打包 x86_64 / arm64：那样编出的二进制要求的是本机的 glibc 版本（例如 Ubuntu 22.04 上是 2.35），在较老的系统上 `dnf` / `rpm` 会因为缺少 `GLIBC_2.3x` 依赖而拒绝安装。
+- **x86_64（`scripts/build-el7.sh`）**：用宿主机的 gcc，配合从 CentOS 7.9 归档镜像取来的 glibc 做链接，不需要 chroot。首次运行会下载约 45 MB 的索引和软件包，缓存在 `~/.cache/monitor-agent-el7`。构建完会检查二进制要求的 glibc 版本没有超过 2.17，并用 CentOS 7 的 glibc 运行测试。产物：`target/generate-rpm/monitor-agent-<ver>-1.x86_64.rpm`、`target/debian/monitor-agent_<ver>-1_amd64.deb`
+- **arm64（`scripts/build-el8.sh`）**：在用户命名空间里 chroot 进 Anolis OS 8.10 的 x86_64 根文件系统取 arm64 的开发包，再用交叉编译器构建，不需要 root 或 docker。首次运行会下载两个架构的镜像（各约 80 MB），缓存在 `~/.cache/monitor-agent-el8`。产物：`target/aarch64-unknown-linux-gnu/generate-rpm/monitor-agent-<ver>-1.aarch64.rpm`、`target/aarch64-unknown-linux-gnu/debian/monitor-agent_<ver>-1_arm64.deb`
 
 armhf（32 位 ARM 硬浮点，ARMv7 及以上，如 RK3506 网关，仅 deb）：
 

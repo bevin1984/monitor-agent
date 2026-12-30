@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Lightweight server resource monitoring agent that collects metrics and pushes JSON to a receiver."
 license = "MIT"
@@ -49,6 +49,13 @@ post_uninstall_script = '''if [ "$1" = "0" ]; then systemctl daemon-reload || :;
 
 [package.metadata.generate-rpm.requires]
 systemd = ">= 239"
+
+# rpm 对 systemd 的依赖按架构区分：
+# - 上面那段（>= 239）用于 arm64 的 rpm：它以 RHEL 8 为基线，由 scripts/build-el8.sh 打包
+# - 下面这个 el7 变体用于 x86_64 的 rpm：它以 CentOS 7 为基线（glibc 2.17），由 scripts/build-el7.sh
+#   用 --variant el7 打包，systemd 219（CentOS / RHEL 7）起就能装
+[package.metadata.generate-rpm.variants.el7.requires]
+systemd = ">= 219"
 
 # ===== DEB 打包配置（cargo-deb）=====
 [package.metadata.deb]

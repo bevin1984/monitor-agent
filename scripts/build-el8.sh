@@ -1,15 +1,18 @@
 #!/bin/sh
-# 以 RHEL 8 家族（glibc 2.28）为基线构建 x86_64 / aarch64 的发布包。
+# 构建 aarch64 的发布包，以 RHEL 8 家族（glibc 2.28）为基线。
 #
-# 这样构建出的二进制可以装进 RHEL/Anolis/Rocky/Alma 8 和 9、Debian 10+、Ubuntu 20.04+。
+# 这样构建出的二进制可以装进 RHEL/Anolis/Rocky/Alma 8 和 9、Debian 10+、Ubuntu 20.04+ 的 arm64 系统。
 # 直接在本机 cargo build 出来的二进制要求的是本机的 glibc 版本，装不进这些系统。
 #
-# 用法：scripts/build-el8.sh [x86_64] [aarch64]        不带参数时两个架构都构建
+# x86_64 的发布包不在这里构建：它以 CentOS 7（glibc 2.17）为基线，新老系统用同一个包，
+# 见 scripts/build-el7.sh。
 #
-# 需要：rustup 管理的 Rust 工具链、cargo-deb、cargo-generate-rpm、unshare、chroot、python3；
-#       构建 aarch64 还需要交叉编译器 aarch64-linux-gnu-gcc（apt install gcc-aarch64-linux-gnu）。
-# 不需要 root 或 docker：脚本在用户命名空间里 chroot 进 Anolis OS 8.10 的根文件系统完成构建，
-# 以 root 身份运行时只使用挂载命名空间。
+# 用法：scripts/build-el8.sh
+#
+# 需要：rustup 管理的 Rust 工具链、cargo-deb、cargo-generate-rpm、unshare、chroot、python3，
+#       以及交叉编译器 aarch64-linux-gnu-gcc（apt install gcc-aarch64-linux-gnu）。
+# 不需要 root 或 docker：脚本在用户命名空间里 chroot 进 Anolis OS 8.10 的 x86_64 根文件系统，
+# 从那里取 arm64 的开发包；以 root 身份运行时只使用挂载命名空间。
 #
 # 环境变量：
 #   MONITOR_AGENT_EL8_CACHE  缓存目录（根文件系统、编译产物），默认 ~/.cache/monitor-agent-el8
@@ -22,62 +25,44 @@ CACHE=${MONITOR_AGENT_EL8_CACHE:-$HOME/.cache/monitor-agent-el8}
 ROOTFS=$CACHE/rootfs
 WORK=$CACHE/work
 CROSS=aarch64-linux-gnu
-ARCHS=${*:-"x86_64 aarch64"}
-
 die() { echo "build-el8.sh: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
 
-for a in $ARCHS; do
-  case "$a" in x86_64|aarch64) ;; *) die "不认识的架构 $a（可选 x86_64、aarch64）" ;; esac
-done
+case "${1:-aarch64}" in
+  aarch64) ;;
+  x86_64) die "x86_64 的发布包以 CentOS 7 为基线，由 scripts/build-el7.sh 构建" ;;
+  *) die "用法：scripts/build-el8.sh（构建 aarch64，不带参数）" ;;
+esac
 for t in cargo rustc cargo-deb cargo-generate-rpm unshare chroot python3; do
   command -v "$t" >/dev/null 2>&1 || die "找不到 $t"
 done
-RUST_SYSROOT=$(rustc --print sysroot)
-[ -x "$RUST_SYSROOT/bin/cargo" ] || die "$RUST_SYSROOT/bin/cargo 不存在，需要 rustup 安装的工具链"
-CARGO_DIR=${CARGO_HOME:-$HOME/.cargo}
-[ -d "$CARGO_DIR" ] || die "找不到 cargo home 目录 $CARGO_DIR"
-mkdir -p "$CACHE" "$WORK/x86_64/home"
+mkdir -p "$CACHE" "$WORK/x86_64"
 
-# 在「用户 + 挂载 + PID」命名空间里 chroot 进 x86_64 的 EL8 根文件系统执行命令。
+# 在「用户 + 挂载 + PID」命名空间里 chroot 进 x86_64 的 EL8 根文件系统执行命令，用来运行里面的 dnf。
 # 根文件系统目录里只多出挂载点目录和 resolv.conf，其余不变。
 el8() {
   R=$ROOTFS/x86_64
-  mkdir -p "$R/proc" "$R/dev" "$R/sys" "$R/run" "$R/tmp" "$R/opt/rust" "$R/opt/cargo" "$R/src" "$R/work"
+  mkdir -p "$R/proc" "$R/dev" "$R/sys" "$R/run" "$R/tmp" "$R/work"
   [ -f "$R/etc/resolv.conf" ] || cp /etc/resolv.conf "$R/etc/resolv.conf"
   if [ "$(id -u)" = 0 ]; then NS="unshare -mpf"; else NS="unshare -Urmpf"; fi
   # shellcheck disable=SC2086
   $NS sh -c '
-    R=$1 REPO=$2 RUST=$3 WORK=$4 CARGO=$5; shift 5
+    R=$1 WORK=$2; shift 2
     mount -t tmpfs tmpfs "$R/run" && mount -t tmpfs tmpfs "$R/tmp" && mount -t proc proc "$R/proc" \
-      && mount --rbind /dev "$R/dev" && mount --rbind /sys "$R/sys" \
-      && mount --bind "$RUST" "$R/opt/rust" && mount --bind "$CARGO" "$R/opt/cargo" \
-      && mount --bind "$REPO" "$R/src" && mount --bind "$WORK/x86_64" "$R/work" \
+      && mount --rbind /dev "$R/dev" && mount --rbind /sys "$R/sys" && mount --bind "$WORK/x86_64" "$R/work" \
       || { echo "build-el8.sh: 挂载根文件系统失败" >&2; exit 1; }
-    exec chroot "$R" /usr/bin/env -i HOME=/work/home \
-      PATH=/opt/rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-      CARGO_HOME=/opt/cargo CARGO_TARGET_DIR=/work/target "$@"
-  ' sh "$R" "$REPO" "$RUST_SYSROOT" "$WORK" "$CARGO_DIR" "$@"
+    exec chroot "$R" /usr/bin/env -i HOME=/root \
+      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
+  ' sh "$R" "$WORK" "$@"
 }
 
-prepare_x86_64() {
-  log "准备 x86_64 的 Anolis 8.10 根文件系统：$ROOTFS/x86_64"
+prepare_host() {
+  log "准备 Anolis 8.10 的 x86_64 根文件系统（用它里面的 dnf 取 arm64 的开发包）：$ROOTFS/x86_64"
   python3 -I "$REPO/scripts/el8-rootfs.py" pull amd64 "$ROOTFS/x86_64"
-  if ! el8 sh -c 'command -v gcc >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1 && dnf download --help >/dev/null 2>&1'; then
-    log "首次使用：在根文件系统里安装编译器和 dnf 插件"
-    el8 sh -c 'dnf install -y gcc gcc-c++ make dnf-plugins-core'
+  if ! el8 sh -c 'command -v dnf >/dev/null 2>&1 && dnf download --help >/dev/null 2>&1'; then
+    log "首次使用：在根文件系统里安装 dnf 插件"
+    el8 sh -c 'dnf install -y dnf-plugins-core'
   fi
-}
-
-build_x86_64() {
-  log "构建 x86_64（Anolis 8.10，glibc 2.28）"
-  el8 sh -c 'cd /src && cargo build --release --locked'
-  log "测试 x86_64（在 glibc 2.28 里运行）"
-  el8 sh -c 'cd /src && cargo test --locked'
-  log "打包 x86_64"
-  mkdir -p "$REPO/target/release"
-  cp "$WORK/x86_64/target/release/monitor-agent" "$REPO/target/release/monitor-agent"
-  cd "$REPO" && cargo deb --no-build && cargo generate-rpm
 }
 
 build_aarch64() {
@@ -121,17 +106,11 @@ EOF
     --auto-req scripts/rpm-find-requires-cross.sh
 }
 
-for a in $ARCHS; do
-  case "$a" in
-    x86_64) prepare_x86_64; build_x86_64 ;;
-    aarch64) prepare_x86_64; build_aarch64 ;;
-  esac
-done
+prepare_host
+build_aarch64
 
 log "完成。这些包里的二进制以 RHEL 8 家族（glibc 2.28）为基线"
-for a in $ARCHS; do
-  case "$a" in
-    x86_64) ls -la target/generate-rpm/*.rpm target/debian/*amd64.deb ;;
-    aarch64) ls -la target/aarch64-unknown-linux-gnu/generate-rpm/*.rpm target/aarch64-unknown-linux-gnu/debian/*.deb ;;
-  esac
-done
+# 按 Cargo.toml 里的版本号列出，免得把 target/ 里留着的老版本也列进来
+VER=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+ls -la "target/aarch64-unknown-linux-gnu/generate-rpm/monitor-agent-$VER-1.aarch64.rpm" \
+  "target/aarch64-unknown-linux-gnu/debian/monitor-agent_$VER-1_arm64.deb"
