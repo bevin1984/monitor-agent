@@ -51,12 +51,14 @@
 ### 一键脚本（推荐）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/bevin1984/monitor-agent/main/scripts/install.sh | sh -s -- --key <你的KEY> --label web-01
+curl -fsSL https://raw.githubusercontent.com/bevin1984/monitor-agent/main/scripts/install.sh | sh -s -- --key <你的KEY> --url <接收端URL> --label web-01
 ```
 
-可选：`--url <接收端URL>`、`--version <ver|latest>`。脚本自动识别发行版与架构（x86_64、aarch64、armv7l/armv8l）。
+`--key` 和 `--url` 一般都要带：包内自带的配置里这两项是占位值，agent 发现 key 仍是占位值会拒绝运行。`--url` 可以省略的两种情况：设置了环境变量 `MONITOR_AGENT_SERVER_URL`，或装完后自己改 `/etc/monitor-agent/config.toml` 里的 `url`。`--label` 可选。
 
-32 位 ARM 设备（如 RK3506 网关）如果访问 GitHub 不稳定，可以先在别的机器上下载 `monitor-agent_<ver>-1_armhf.deb` 再拷到设备上，按下面的"包安装"方式安装。
+安装指定版本时加 `--version <ver>`（默认 `latest`）。脚本自动识别发行版与架构（x86_64、aarch64、armv7l/armv8l）。
+
+32 位 ARM 设备（如 RK3506 网关）如果访问 GitHub 不稳定，可以先在别的机器上下载 `monitor-agent_<ver>-1_armhf.deb` 再拷到设备上，按下面的"包安装"方式安装；包安装不会写入 key 和地址，装完后按"配置"一节修改 `config.toml` 并重启服务。
 
 ### 包安装
 

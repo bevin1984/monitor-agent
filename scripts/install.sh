@@ -2,12 +2,15 @@
 # monitor-agent 一键安装脚本
 #
 # 用法：
-#   curl -fsSL <发布地址>/install.sh | sh -s -- --key <KEY> --label <NAME>
-#   可选参数：
-#     --url <URL>       接收端地址（默认用包内配置）
-#     --version <ver>   版本号或 latest（默认 latest）
+#   curl -fsSL <发布地址>/install.sh | sh -s -- --key <KEY> --url <URL> --label <NAME>
+#   参数：
+#     --key <KEY>       必填。包内配置里的 key 是占位值，不设置 agent 会拒绝运行
+#     --url <URL>       接收端地址。一般都要带（包内是占位地址）；已设置环境变量
+#                       MONITOR_AGENT_SERVER_URL，或打算装完后自己改配置时可以省略
+#     --label <NAME>    可选，服务器自定义标识
+#     --version <ver>   可选，版本号或 latest（默认 latest）
 #   先下载再用：
-#     sh install.sh --key xxx --label web-01
+#     sh install.sh --key xxx --url https://example.com/data/server --label web-01
 #
 # 环境变量：
 #   MONITOR_AGENT_REPO  发布下载基址（必须以 https:// 开头，默认见下方）
